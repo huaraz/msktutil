@@ -99,36 +99,40 @@ void set_supportedEncryptionTypes(msktutil_flags *flags, char * value)
     flags->supportedEncryptionTypes = strtol(value, NULL, 0);
 }
 
-void set_cleanup_enctype(msktutil_flags *flags, char * value)
+/* Parse string representation of enctype into numeric krb5 enctype
+ * (not to be mistaken with the numeric AD enctype!)
+ */
+int parse_enctype(const std::string &value)
 {
-    int enctype = -1;
-    if (sform(value).compare(sform("des-cbc-crc")) == 0) {
+    int enctype;
+
+    if ("des-cbc-crc" == value)
         enctype = 1;
-    } else if (sform(value).compare(sform("des-cbc-md5")) == 0) {
+    else if ("des-cbc-md5" == value)
         enctype = 3;
-    } else if ((sform(value).compare(sform("arcfour-hmac-md5")) == 0) ||
-               (sform(value).compare(sform("arcfour-hmac")) == 0) ||
-               (sform(value).compare(sform("arcfour")) == 0) ||
-               (sform(value).compare(sform("rc4-hmac-md5")) == 0) ||
-               (sform(value).compare(sform("rc4-hmac")) == 0) ||
-               (sform(value).compare(sform("rc4")) == 0)) {
+    else if ("arcfour-hmac-md5" == value ||
+             "arcfour-hmac" == value ||
+             "arcfour" == value ||
+             "rc4-hmac-md5" == value ||
+             "rc4-hmac" == value ||
+             "rc4" == value)
         enctype = 23;
-    } else if ((sform(value).compare(sform("aes128-cts-hmac-sha1-96")) == 0) ||
-               (sform(value).compare(sform("aes128-cts-hmac-sha1")) == 0) ||
-               (sform(value).compare(sform("aes128-cts-hmac")) == 0) ||
-               (sform(value).compare(sform("aes128-cts")) == 0) ||
-               (sform(value).compare(sform("aes128")) == 0)) {
+    else if ("aes128-cts-hmac-sha1-96" == value ||
+             "aes128-cts-hmac-sha1" == value ||
+             "aes128-cts-hmac" == value ||
+             "aes128-cts" == value ||
+             "aes128" == value)
         enctype = 17;
-    } else if ((sform(value).compare(sform("aes256-cts-hmac-sha1-96")) == 0) ||
-               (sform(value).compare(sform("aes256-cts-hmac-sha1")) == 0) ||
-               (sform(value).compare(sform("aes256-cts-hmac")) == 0) ||
-               (sform(value).compare(sform("aes256-cts")) == 0) ||
-               (sform(value).compare(sform("aes256")) == 0)) {
+    else if ("aes256-cts-hmac-sha1-96" == value ||
+             "aes256-cts-hmac-sha1" == value ||
+             "aes256-cts-hmac" == value ||
+             "aes256-cts" == value ||
+             "aes256" == value)
         enctype = 18;
-    } else {
+    else {
         fprintf(stderr,
                 "Error: enctype = %s not supported. "
-                "Supported enctype strings are\n", value
+                "Supported enctype strings are\n", value.c_str()
             );
         fprintf(stderr, "  des-cbc-crc\n");
         fprintf(stderr, "  des-cbc-md5\n");
@@ -137,7 +141,8 @@ void set_cleanup_enctype(msktutil_flags *flags, char * value)
         fprintf(stderr, "  aes256\n");
         exit(1);
     }
-    flags->cleanup_enctype = enctype;
+
+    return enctype;
 }
 
 void do_verbose()
@@ -592,6 +597,9 @@ int execute(msktutil_exec *exec, msktutil_flags *flags)
         }
         ret = flush_keytab(flags);
         return ret;
+    } else if (exec->mode == MODE_DELETE) {
+        ret = ldap_delete_account(flags);
+        return ret;
     } else if (exec->mode == MODE_CREATE ||
                exec->mode == MODE_UPDATE ||
                exec->mode == MODE_AUTO_UPDATE) {
@@ -730,6 +738,36 @@ int execute(msktutil_exec *exec, msktutil_flags *flags)
         add_and_remove_principals(exec);
         wait_for_new_kvno(flags);
         return ret;
+    } else if (exec->mode == MODE_RESET) {
+        /* reset mode will only work for machine accounts:*/
+        if (flags->use_service_account) {
+            fprintf(stderr, "Error: \"reset\" mode and "
+                            "\"--use-service-account\" are "
+                            "mutually exclusive\n");
+            return 1;
+        }
+
+        /* Change account password to default value: */
+        flags->password = create_default_machine_password(
+            flags->sAMAccountName);
+
+        /* Check if computer account exists, update if so, error if
+         * not. */
+        if (!ldap_check_account(flags)) {
+            fprintf(stderr, "Error: the account %s does "
+                            "not exist and cannot be "
+                            "reset\n", flags->sAMAccountName.c_str());
+            return 1;
+        }
+
+        /* Set the password. */
+        ret = set_password(flags);
+        if (ret) {
+            fprintf(stderr, "Error: set_password failed\n");
+            return ret;
+        }
+        wait_for_new_kvno(flags);
+        return ret;
     } else if (exec->mode == MODE_CLEANUP) {
         fprintf(stdout, "Cleaning keytab %s\n",
                 flags->keytab_writename.c_str());
@@ -780,6 +818,8 @@ int main(int argc, char *argv [])
             exec->set_mode(MODE_CLEANUP);
         } else if (!strcmp(argv[1], "delete")) {
             exec->set_mode(MODE_DELETE);
+        } else if (!strcmp(argv[1], "reset")) {
+            exec->set_mode(MODE_RESET);
         }
     }
 
@@ -1201,7 +1241,7 @@ int main(int argc, char *argv [])
 
         if (!strcmp(argv[i], "--remove-enctype")) {
             if (++i < argc) {
-                set_cleanup_enctype(flags, argv[i]);
+                flags->cleanup_enctype = parse_enctype(argv[i]);
             } else {
                 fprintf(stderr,
                         "Error: No number given after '%s'\n",
@@ -1321,6 +1361,16 @@ int main(int argc, char *argv [])
         /* Default, no options present */
         fprintf(stderr, "Error: No command given\n");
         goto error;
+    }
+
+    /* delete mode will only work with admin credentials */
+    if (exec->mode == MODE_DELETE) {
+        flags->user_creds_only = true;
+    }
+
+    /* reset mode will only work with admin credentials */
+    if (exec->mode == MODE_RESET) {
+        flags->user_creds_only = true;
     }
 
     try {
